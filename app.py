@@ -1,9 +1,11 @@
 import os
+import io
 import json
+import base64
+import urllib.request
+import urllib.error
 from PIL import Image
 import streamlit as st
-from google import genai
-from google.genai import types
 
 # ==========================================
 # 1. PAGE SETUP & API KEY
@@ -14,16 +16,16 @@ st.set_page_config(
     layout="wide"
 )
 
-GEMINI_MODEL = "gemini-4-hydrogen"
+GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-flash"]
 
 def get_api_key() -> str:
     try:
         key = st.secrets.get("GEMINI_API_KEY", "")
         if key:
-            return key
+            return key.strip()
     except Exception:
         pass
-    return os.getenv("GEMINI_API_KEY", "")
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
 # ==========================================
 # 2. SESSION MEMORY (PER VISITOR)
@@ -153,9 +155,56 @@ Student's Mistake DNA: {dna}
 Strict Guidelines:
 - Respond in {p['medium']} (if Bengali or Hindi, keep key Board technical terms in English brackets too).
 - Keep answers crisp, structured, and under 180 words unless grading a full handwritten page.
-- If the student makes a recurring conceptual/exam mistake, append at the very end on a new line:
+- If the student makes a clear conceptual/exam mistake, append at the very end on a new line:
   [LOG_DNA: <5-word trap summary>]
 """
+
+def call_gemini_rest(sys_prompt: str, user_text: str, image, api_key: str) -> str:
+    parts = [{"text": user_text}]
+    if image is not None:
+        rgb_img = image.convert("RGB")
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="JPEG", quality=85)
+        img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": img_b64
+            }
+        })
+
+    payload = json.dumps({
+        "system_instruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0.4}
+    }).encode("utf-8")
+
+    last_err = ""
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key
+            },
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            last_err = f"HTTP {e.code} ({model}): {err_body}"
+            if e.code == 404:
+                continue
+            return f"API Error: {last_err}"
+        except Exception as e:
+            last_err = str(e)
+
+    return f"Could not connect to Gemini API: {last_err}"
 
 def ask_roottrace(user_text: str, image=None, api_key: str = "") -> tuple:
     mode = detect_mode(profile, user_text, has_image=(image is not None))
@@ -167,23 +216,7 @@ def ask_roottrace(user_text: str, image=None, api_key: str = "") -> tuple:
         if recent_context else user_text
     )
 
-    contents = [prompt_text]
-    if image is not None:
-        contents.append(image)
-
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=sys_prompt,
-                temperature=0.4,
-            ),
-        )
-        reply = response.text or "Kuch technical issue aaya, ek baar phir try karein."
-    except Exception as e:
-        reply = f"Error: {e}"
+    reply = call_gemini_rest(sys_prompt, prompt_text, image, api_key)
 
     if "[LOG_DNA:" in reply:
         start = reply.find("[LOG_DNA:") + len("[LOG_DNA:")
@@ -303,3 +336,4 @@ if final_prompt:
             "mode": mode,
             "content": reply
         })
+    
