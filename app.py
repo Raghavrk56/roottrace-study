@@ -16,7 +16,14 @@ st.set_page_config(
     layout="wide"
 )
 
-GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-flash"]
+# Agar ek model busy (503) ho toh khud agle model par switch ho jayega
+GEMINI_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite"
+]
 
 def get_api_key() -> str:
     try:
@@ -198,13 +205,15 @@ def call_gemini_rest(sys_prompt: str, user_text: str, image, api_key: str) -> st
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             last_err = f"HTTP {e.code} ({model}): {err_body}"
-            if e.code == 404:
+            # Model unavailable / busy / rate-limited -> try next model automatically
+            if e.code in (404, 429, 500, 503):
                 continue
             return f"API Error: {last_err}"
         except Exception as e:
             last_err = str(e)
+            continue
 
-    return f"Could not connect to Gemini API: {last_err}"
+    return f"Saare models abhi busy hain, 10 second baad dubara try karein. ({last_err})"
 
 def ask_roottrace(user_text: str, image=None, api_key: str = "") -> tuple:
     mode = detect_mode(profile, user_text, has_image=(image is not None))
@@ -336,4 +345,3 @@ if final_prompt:
             "mode": mode,
             "content": reply
         })
-    
